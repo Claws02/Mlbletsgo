@@ -2,33 +2,44 @@ name: MLB Daily Pipeline
 
 on:
   schedule:
-    # 10:00 AM ET = 14:00 UTC (standard time) / 15:00 UTC adjusts for DST
-    # Running at 14:00 UTC covers ET morning pre-game window year-round
+    # 14:00 UTC = 10:00 AM ET (standard) / 9:00 AM ET (daylight)
+    # Runs before most first pitches; odds are available by 9 AM ET
     - cron: "0 14 * * *"
-  workflow_dispatch:  # allow manual trigger from GitHub UI
+  workflow_dispatch:
     inputs:
       date:
-        description: "Target date (YYYY-MM-DD). Defaults to today."
+        description: "Override date (YYYY-MM-DD). Leave blank for today."
         required: false
         default: ""
+      force_retrain:
+        description: "Force model retrain even if not Sunday"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write   # needed to commit picks/ back to the repo
 
 jobs:
-  daily-pipeline:
+  pipeline:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     env:
-      ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
-      DB_PATH: data/mlbetsgo.db
+      ODDS_API_KEY:        ${{ secrets.ODDS_API_KEY }}
+      TELEGRAM_BOT_TOKEN:  ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID:    ${{ secrets.TELEGRAM_CHAT_ID }}
 
     steps:
+      # ── 1. Checkout ────────────────────────────────────────────────────────
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          # Fetch the full model artifact from the branch (if cached via LFS or artifacts)
-          lfs: false
+          # Fetch with a token that allows pushing commits back
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 1
 
-      - name: Set up Python
+      # ── 2. Python setup ────────────────────────────────────────────────────
+      - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -37,27 +48,8 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Restore database from cache
-        id: cache-db
-        uses: actions/cache@v4
-        with:
-          path: data/mlbetsgo.db
-          key: mlbetsgo-db-${{ github.run_id }}
-          restore-keys: |
-            mlbetsgo-db-
-
-      - name: Restore model artifacts from cache
-        uses: actions/cache@v4
-        with:
-          path: models/
-          key: mlbetsgo-models-${{ github.run_id }}
-          restore-keys: |
-            mlbetsgo-models-
-
-      - name: Initialize database (idempotent)
-        run: python scripts/01_init_db.py
-
-      - name: Determine target date
+      # ── 3. Resolve target date ─────────────────────────────────────────────
+      - name: Resolve target date
         id: date
         run: |
           if [ -n "${{ github.event.inputs.date }}" ]; then
@@ -65,37 +57,103 @@ jobs:
           else
             echo "TARGET_DATE=$(date -u +%Y-%m-%d)" >> $GITHUB_ENV
           fi
+          echo "DOW=$(date -u +%u)" >> $GITHUB_ENV   # 7 = Sunday
 
-      - name: Run ETL pipeline (fetch results + odds)
+      # ── 4. Restore database from cache ────────────────────────────────────
+      #
+      # Strategy: save with a new unique key each run, restore from the most
+      # recent run via the prefix fallback. This means the DB accumulates
+      # history across runs even if cache keys differ.
+      #
+      - name: Restore database cache
+        id: cache-db
+        uses: actions/cache/restore@v4
+        with:
+          path: data/mlbetsgo.db
+          key: mlbetsgo-db-${{ github.run_id }}
+          restore-keys: |
+            mlbetsgo-db-
+
+      # ── 5. Restore model cache ────────────────────────────────────────────
+      - name: Restore model cache
+        id: cache-model
+        uses: actions/cache/restore@v4
+        with:
+          path: models/
+          key: mlbetsgo-model-${{ github.run_id }}
+          restore-keys: |
+            mlbetsgo-model-
+
+      # ── 6. Init DB (idempotent — safe to run every time) ──────────────────
+      - name: Initialize database schema
+        run: python scripts/01_init_db.py
+
+      # ── 7. ETL: fetch yesterday's results + today's odds ──────────────────
+      - name: Run ETL pipeline
         run: python scripts/02_etl_pipeline.py --date "$TARGET_DATE"
 
-      - name: Compute rolling EWMA features
+      # ── 8. Compute EWMA rolling features ──────────────────────────────────
+      - name: Compute rolling features
         run: python scripts/03_features.py
 
-      - name: Train / retrain model (weekly on Sundays)
-        if: ${{ github.event_name == 'workflow_dispatch' || format('{0}', github.run_attempt) == '1' && contains(fromJson('["0"]'), toJson(github.event.schedule)) }}
+      # ── 9. Train / retrain model ──────────────────────────────────────────
+      # Retrain on Sundays (DOW=7) or if model is missing or force flag is set.
+      - name: Train model (if needed)
         run: |
-          # Always retrain if model file is absent; otherwise retrain weekly (Sunday = day 0)
-          if [ ! -f models/xgb_model.ubj ] || [ "$(date -u +%u)" = "7" ]; then
-            echo "Running full model retrain..."
+          NEED_TRAIN=false
+          [ ! -f models/xgb_model.ubj ] && NEED_TRAIN=true && echo "Model missing — training"
+          [ "$DOW" = "7" ]              && NEED_TRAIN=true && echo "Sunday retrain"
+          [ "${{ github.event.inputs.force_retrain }}" = "true" ] && NEED_TRAIN=true && echo "Force retrain"
+          if [ "$NEED_TRAIN" = "true" ]; then
             python scripts/04_train.py
           else
-            echo "Skipping retrain — model exists and it's not Sunday"
+            echo "Skipping retrain (not Sunday, model exists)"
           fi
 
+      # ── 10. Run inference → picks ─────────────────────────────────────────
       - name: Run inference and generate picks
         run: python scripts/05_inference.py --date "$TARGET_DATE" --min-edge 0.03
 
-      - name: Save picks artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: picks-${{ env.TARGET_DATE }}
-          path: |
-            data/mlbetsgo.db
-          retention-days: 30
+      # ── 11. Commit picks markdown back to repo ────────────────────────────
+      #
+      # The picks/ directory is committed so you can browse today's
+      # recommendations on GitHub mobile without any extra tooling.
+      #
+      - name: Commit picks to repository
+        run: |
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.name  "github-actions[bot]"
+          git add picks/
+          if git diff --staged --quiet; then
+            echo "No new picks to commit"
+          else
+            git commit -m "picks: $TARGET_DATE [skip ci]"
+            git push origin HEAD
+          fi
 
-      - name: Save updated model artifacts
+      # ── 12. Save updated DB and model to cache ────────────────────────────
+      - name: Save database cache
+        uses: actions/cache/save@v4
+        with:
+          path: data/mlbetsgo.db
+          key: mlbetsgo-db-${{ github.run_id }}
+
+      - name: Save model cache
         uses: actions/cache/save@v4
         with:
           path: models/
-          key: mlbetsgo-models-${{ github.run_id }}
+          key: mlbetsgo-model-${{ github.run_id }}
+
+      # ── 13. Telegram notification ─────────────────────────────────────────
+      - name: Send Telegram picks notification
+        if: ${{ env.TELEGRAM_BOT_TOKEN != '' && env.TELEGRAM_CHAT_ID != '' }}
+        run: python scripts/notify.py --date "$TARGET_DATE"
+
+      # ── 14. Upload picks as workflow artifact (90-day backup) ─────────────
+      - name: Upload picks artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: picks-${{ env.TARGET_DATE }}
+          path: picks/${{ env.TARGET_DATE }}.md
+          retention-days: 90

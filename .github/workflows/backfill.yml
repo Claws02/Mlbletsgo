@@ -1,0 +1,100 @@
+name: Historical Data Backfill
+
+# Run this ONCE to seed the database with historical seasons.
+# It is manual-trigger only — no schedule.
+on:
+  workflow_dispatch:
+    inputs:
+      start_year:
+        description: "First season to backfill (e.g. 2019)"
+        required: true
+        default: "2019"
+      end_year:
+        description: "Last season to backfill (e.g. 2024)"
+        required: true
+        default: "2024"
+
+permissions:
+  contents: write
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120   # pybaseball can be slow over many seasons
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # Restore any previously cached DB so we don't re-download everything
+      - name: Restore database cache
+        uses: actions/cache/restore@v4
+        with:
+          path: data/mlbetsgo.db
+          key: mlbetsgo-db-backfill-${{ github.run_id }}
+          restore-keys: |
+            mlbetsgo-db-backfill-
+            mlbetsgo-db-
+
+      - name: Initialize database schema
+        run: python scripts/01_init_db.py
+
+      - name: Run historical backfill
+        run: |
+          python scripts/06_backfill.py \
+            --start ${{ github.event.inputs.start_year }} \
+            --end   ${{ github.event.inputs.end_year }}
+
+      - name: Compute EWMA features for all backfilled data
+        run: python scripts/03_features.py
+
+      - name: Train initial model on backfilled data
+        run: python scripts/04_train.py --train-end ${{ github.event.inputs.end_year }}
+
+      # Save DB to cache so daily_run.yml can pick it up
+      - name: Save database cache
+        uses: actions/cache/save@v4
+        with:
+          path: data/mlbetsgo.db
+          key: mlbetsgo-db-backfill-${{ github.run_id }}
+
+      - name: Save model cache
+        uses: actions/cache/save@v4
+        with:
+          path: models/
+          key: mlbetsgo-model-${{ github.run_id }}
+
+      # Upload DB as artifact for long-term access
+      - name: Upload backfilled database as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mlbetsgo-db-backfill-${{ github.event.inputs.start_year }}-${{ github.event.inputs.end_year }}
+          path: |
+            data/mlbetsgo.db
+            models/
+          retention-days: 400   # keep the bootstrap artifact as long as possible
+
+      # Commit model eval metrics + picks dirs to repo
+      - name: Commit model artifacts to repository
+        run: |
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.name  "github-actions[bot]"
+          mkdir -p picks
+          git add models/eval_metrics.json models/feature_cols.json picks/ || true
+          if git diff --staged --quiet; then
+            echo "Nothing to commit"
+          else
+            git commit -m "backfill: seed model artifacts ${{ github.event.inputs.start_year }}-${{ github.event.inputs.end_year }} [skip ci]"
+            git push origin HEAD
+          fi

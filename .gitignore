@@ -4,11 +4,17 @@ __pycache__/
 dist/
 build/
 .env
-*.db
-*.sqlite3
+
+# Raw downloaded data (large, regenerable)
 data/raw/
-models/*.pkl
-models/*.json
-models/*.ubj
-.DS_Store
+data/processed/
+
+# The main SQLite DB is NOT tracked in git — it lives in GitHub Actions
+# cache and artifacts. Only picks/ and model metadata are committed.
+data/mlbetsgo.db
+
+# Trained model binary — large, rebuilt weekly by Actions
+models/xgb_model.ubj
+
+# Logs
 *.log
