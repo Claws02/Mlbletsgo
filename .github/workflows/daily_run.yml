@@ -1,0 +1,101 @@
+name: MLB Daily Pipeline
+
+on:
+  schedule:
+    # 10:00 AM ET = 14:00 UTC (standard time) / 15:00 UTC adjusts for DST
+    # Running at 14:00 UTC covers ET morning pre-game window year-round
+    - cron: "0 14 * * *"
+  workflow_dispatch:  # allow manual trigger from GitHub UI
+    inputs:
+      date:
+        description: "Target date (YYYY-MM-DD). Defaults to today."
+        required: false
+        default: ""
+
+jobs:
+  daily-pipeline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
+      DB_PATH: data/mlbetsgo.db
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          # Fetch the full model artifact from the branch (if cached via LFS or artifacts)
+          lfs: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Restore database from cache
+        id: cache-db
+        uses: actions/cache@v4
+        with:
+          path: data/mlbetsgo.db
+          key: mlbetsgo-db-${{ github.run_id }}
+          restore-keys: |
+            mlbetsgo-db-
+
+      - name: Restore model artifacts from cache
+        uses: actions/cache@v4
+        with:
+          path: models/
+          key: mlbetsgo-models-${{ github.run_id }}
+          restore-keys: |
+            mlbetsgo-models-
+
+      - name: Initialize database (idempotent)
+        run: python scripts/01_init_db.py
+
+      - name: Determine target date
+        id: date
+        run: |
+          if [ -n "${{ github.event.inputs.date }}" ]; then
+            echo "TARGET_DATE=${{ github.event.inputs.date }}" >> $GITHUB_ENV
+          else
+            echo "TARGET_DATE=$(date -u +%Y-%m-%d)" >> $GITHUB_ENV
+          fi
+
+      - name: Run ETL pipeline (fetch results + odds)
+        run: python scripts/02_etl_pipeline.py --date "$TARGET_DATE"
+
+      - name: Compute rolling EWMA features
+        run: python scripts/03_features.py
+
+      - name: Train / retrain model (weekly on Sundays)
+        if: ${{ github.event_name == 'workflow_dispatch' || format('{0}', github.run_attempt) == '1' && contains(fromJson('["0"]'), toJson(github.event.schedule)) }}
+        run: |
+          # Always retrain if model file is absent; otherwise retrain weekly (Sunday = day 0)
+          if [ ! -f models/xgb_model.ubj ] || [ "$(date -u +%u)" = "7" ]; then
+            echo "Running full model retrain..."
+            python scripts/04_train.py
+          else
+            echo "Skipping retrain — model exists and it's not Sunday"
+          fi
+
+      - name: Run inference and generate picks
+        run: python scripts/05_inference.py --date "$TARGET_DATE" --min-edge 0.03
+
+      - name: Save picks artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: picks-${{ env.TARGET_DATE }}
+          path: |
+            data/mlbetsgo.db
+          retention-days: 30
+
+      - name: Save updated model artifacts
+        uses: actions/cache/save@v4
+        with:
+          path: models/
+          key: mlbetsgo-models-${{ github.run_id }}
